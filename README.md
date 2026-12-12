@@ -65,3 +65,7 @@ desktop-file-install --dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications" \
 4. **检查闪烁**　在真实 GNOME 会话中，用浅色背景托住持续重绘的深色测试窗口，在下半部显示动态时间标记。录制 MP4 和 GIF，逐帧检查上半部固定区域是否混入背景色块。同时检查静止画面录制时长。
 
 首帧画面距按下录制不超过 300 ms，成片时长与按下录制到停止的间隔相差不超过 300 ms。动态画面无连续 0.5 秒以上的冻结。四角标记齐全，成片不含工具栏和边框。
+
+## 许可证
+
+[MIT License](LICENSE) © 2026 Huanfly
