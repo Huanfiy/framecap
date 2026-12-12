@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Framecap
+GenericName=区域录屏
+Comment=框选屏幕区域，录制 MP4 视频和 GIF 动图
+Keywords=录屏;录制;截图;GIF;MP4;Screen Recorder;
+Exec=framecap
+Icon=framecap
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true
+StartupWMClass=Framecap

@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -B
+"""Framecap — X11 区域录屏。"""
+import json
+import math
+import time
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Keybinder", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Keybinder, Pango
+from capture import Capture
+
+ROOT = Path(__file__).resolve().parent
+CONFIG = Path(GLib.get_user_config_dir()) / "framecap/settings.json"
+KEY = "<Ctrl><Alt>r"
+BORDER = 6  # 透明的边缘拖动区
+BAR = 38
+MIN_WIDTH, MIN_HEIGHT = 390, BAR + 2 * BORDER + 48
+
+
+def button(name, text, action):
+    b = Gtk.Button(label=text, name=name, focus_on_click=False)
+    b.connect("clicked", lambda _: action())
+    return b
+
+
+class Frame(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Framecap", decorated=False)
+        self.set_visual(self.get_screen().get_rgba_visual())
+        self.set_app_paintable(True)
+        self.set_keep_above(True)
+        self.set_icon_from_file(str(ROOT / "framecap.svg"))
+        self.set_size_request(MIN_WIDTH, MIN_HEIGHT)
+        self.recording = None
+        self.last = None
+        self.closing = False
+        self.copied = None
+
+        saved = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+        self.format = saved.get("format", "MP4")
+        self.fps = saved.get("fps", 10)
+        rect = self.get_display().get_primary_monitor().get_workarea()
+        w, h = saved.get("size", [960, 540])
+        w, h = min(w + 2 * BORDER, rect.width), min(h + BAR + 2 * BORDER, rect.height)
+        x, y = saved.get("position", [(rect.width - w) // 2, (rect.height - h) // 2])
+        self.move(max(0, min(x, rect.width - w)), max(rect.y, min(y, rect.y + rect.height - h)))
+        self.set_default_size(w, h)
+
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(layout)
+        self.bar = Gtk.Box(name="bar", spacing=7, height_request=BAR)
+        layout.pack_start(self.bar, False, False, 0)
+        self.bar.add(Gtk.Label(label="⠿", name="grip"))
+        self.size_text = Gtk.Label(name="size", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.bar.pack_start(self.size_text, True, True, 0)
+        self.folder = button("folder", "打开目录", self.open_folder)
+        self.copy = button("copy", "复制文件", self.copy_file)
+        self.bar.add(self.folder)
+        self.bar.add(self.copy)
+        self.format_btn = Gtk.MenuButton(name="format", focus_on_click=False)
+        self.bar.add(self.format_btn)
+        self.build_menu()
+        self.rec = button("record", "●  录制", self.toggle)
+        self.bar.add(self.rec)
+        close = button("close", "", self.close)
+        close.set_always_show_image(True)
+        close.set_image(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU))
+        self.bar.add(close)
+
+        self.canvas = Gtk.DrawingArea()
+        layout.pack_start(self.canvas, True, True, 0)
+        self.canvas.connect("draw", self.draw_frame)
+        self.canvas.connect("size-allocate", self.update_area)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK |
+                        Gdk.EventMask.SCROLL_MASK)
+        self.connect("button-press-event", self.drag)
+        self.connect("motion-notify-event", self.cursor)
+        self.connect("scroll-event", self.zoom)
+        self.connect("delete-event", self.on_close)
+        targets = ["text/uri-list", "x-special/gnome-copied-files"]
+        Gtk.selection_add_targets(self, Gdk.SELECTION_CLIPBOARD,
+                                  [Gtk.TargetEntry.new(t, 0, i) for i, t in enumerate(targets)])
+        self.connect("selection-get", self.selection_data)
+        layout.show_all()
+        self.update_bar()
+        self.show()
+        self.update_area()
+        timer = GLib.timeout_add(50, self.animate_corners)
+        self.connect("destroy", lambda *_: GLib.source_remove(timer))
+        Keybinder.init()
+        if not Keybinder.bind(KEY, lambda *_: self.toggle()):
+            self.message("快捷键已占用", "请退出占用 Ctrl+Alt+R 的应用，再重启 Framecap")
+        else:
+            self.connect("destroy", lambda *_: Keybinder.unbind(KEY))
+
+    def build_menu(self):
+        menu = Gtk.Menu(name="formats")
+        group = None
+        for fmt, fps in [("MP4", 10), ("MP4", 30), ("GIF", 10)]:
+            title = "MP4 视频" if fmt == "MP4" else "GIF 动图"
+            item = Gtk.RadioMenuItem.new_with_label_from_widget(group, f"{title}   ·   {fps} 帧/秒")
+            item.set_active((fmt, fps) == (self.format, self.fps))
+            item.connect("toggled", self.choose, fmt, fps)
+            menu.append(item)
+            group = item
+        menu.show_all()
+        self.format_btn.set_popup(menu)
+        self.format_btn.set_label(self.format + "  ▾")
+
+    def choose(self, item, fmt, fps):
+        if item.get_active():
+            self.format, self.fps = fmt, fps
+            self.format_btn.get_child().set_text(fmt + "  ▾")
+
+    def update_bar(self):
+        active = self.recording is not None
+        self.format_btn.set_visible(not active)
+        self.folder.set_visible(bool(self.last) and not active)
+        self.copy.set_visible(bool(self.last) and not active)
+        self.rec.get_child().set_text("■  停止" if active else "●  录制")
+        self.size_text.set_name("time" if active else "size")
+        if not active:
+            self.show_size()
+        self.rec.set_sensitive(True)
+        self.pulse_start = time.monotonic()
+        self.animate_corners()
+        self.bar.queue_resize()
+
+    def area(self):
+        a = self.canvas.get_allocation()
+        return BORDER, a.y + BORDER, (a.width - 2 * BORDER) & ~1, (a.height - 2 * BORDER) & ~1
+
+    def show_size(self):
+        _, _, w, h = self.area()
+        compact = self.last and w < 500
+        self.size_text.set_text("" if compact else f"{w} × {h}")
+        self.folder.get_child().set_text("目录" if compact else "打开目录")
+        self.copy.get_child().set_text("复制" if compact else "复制文件")
+
+    def update_area(self, *_):
+        if not self.get_realized():
+            return
+        x, y, w, h = self.area()
+        if w <= 0 or h <= 0:
+            return
+        # 在 X11 上直接裁掉中心，避免窗口管理器的外框拦截点击。
+        bounds = (self.get_allocated_width(), self.get_allocated_height())
+        region = cairo.Region(cairo.RectangleInt(0, 0, *bounds))
+        region.subtract(cairo.RectangleInt(x, y, w, h))
+        self.shape_combine_region(region)
+        if not self.recording and self.size_text.get_name() != "note":
+            self.show_size()
+
+    def do_draw(self, cr):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+        Gtk.ApplicationWindow.do_draw(self, cr)
+
+    def animate_corners(self):
+        # 只刷新四角，避免大选区每帧都重绘。
+        w, h = self.canvas.get_allocated_width(), self.canvas.get_allocated_height()
+        for x in (0, w - 32):
+            for y in (0, h - 32):
+                self.canvas.queue_draw_area(x, y, 32, 32)
+        return True
+
+    def draw_frame(self, _, cr):
+        elapsed = time.monotonic() - self.pulse_start
+        period = 1.2 if self.recording else 3.0
+        pulse = (1 + math.cos(math.tau * elapsed / period)) / 2
+        if self.recording:
+            pulse **= 4  # 收窄亮峰，录制时每周期轻闪一次。
+            color = (1, .37, .35)
+        else:
+            color = (.10, .94, .83)
+        arm = 16 + 7 * pulse
+        x, _, w, h = self.area()
+        y = BORDER
+        for u, dx in [(x - 2, arm), (x + w + 2, -arm)]:
+            for v, dy in [(y - 2, arm), (y + h + 2, -arm)]:
+                cr.move_to(u + dx, v)
+                cr.line_to(u, v)
+                cr.line_to(u, v + dy)
+        cr.set_line_width(4)
+        cr.set_source_rgba(.02, .06, .09, .42)
+        cr.stroke_preserve()
+        cr.set_line_width(2 + pulse)
+        cr.set_source_rgba(*color, .65 + .35 * pulse)
+        cr.stroke()
+
+    def zoom(self, _, event):
+        left, top = self.get_position()
+        bar_height = self.bar.get_allocated_height()
+        if self.recording or event.y_root - top >= bar_height:
+            return False
+        # 固定上沿和鼠标所指的水平位置，连续滚动时工具栏不会跑出指针。
+        _, _, w, h = self.area()
+        rect = self.get_display().get_primary_monitor().get_workarea()
+        dw, dh = 2 * BORDER, bar_height + 2 * BORDER
+        if event.direction == Gdk.ScrollDirection.UP:
+            max_w = (rect.width - dw) & ~1
+            max_h = (rect.y + rect.height - top - dh) & ~1
+            scale = min(1.05, max_w / w, max_h / h)
+            if scale <= 1:
+                return True
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            scale = max(1 / 1.05, (MIN_WIDTH - dw) / w, (MIN_HEIGHT - dh) / h)
+        else:
+            return False
+        width = 2 * round(w * scale / 2) + dw
+        height = 2 * round(h * scale / 2) + dh
+        x = round(event.x_root - (event.x_root - left) * width / self.get_allocated_width())
+        self.move(max(rect.x, min(x, rect.x + rect.width - width)), top)
+        self.resize(width, height)
+        return True
+
+    def edge(self, event):
+        left, top = self.get_position()
+        x, y = event.x_root - left, event.y_root - top
+        w, h = self.get_size()
+        side = "w" if x < BORDER else "e" if x >= w - BORDER - 1 else ""
+        top = "n" if y < 4 or BAR <= y < BAR + BORDER else "s" if y >= h - BORDER - 1 else ""
+        return top + side
+
+    def cursor(self, _, event):
+        edge = self.edge(event)
+        name = "default" if self.recording else (edge + "-resize" if edge else "move")
+        self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), name))
+
+    def drag(self, _, event):
+        if event.button != 1 or self.recording:
+            return
+        edge = self.edge(event)
+        args = (1, int(event.x_root), int(event.y_root), event.time)
+        if edge:
+            edges = ("nw", "n", "ne", "w", "e", "sw", "s", "se")
+            self.begin_resize_drag(Gdk.WindowEdge(edges.index(edge)), *args)
+        else:
+            self.begin_move_drag(*args)
+        return True
+
+    def message(self, text, detail=None):
+        self.size_text.set_name("note")
+        self.size_text.set_text(text)
+        self.size_text.set_tooltip_text(detail)
+
+    def toggle(self):
+        if self.recording:
+            if self.rec.get_sensitive():
+                self.rec.set_sensitive(False)
+                self.rec.get_child().set_text("保存中")
+                self.recording.stop()
+            return
+        self.format_btn.set_active(False)
+        x, y, w, h = self.area()
+        _, left, top = self.get_window().get_origin()
+        x, y = left + x, top + y
+        screen = self.get_screen().get_root_window()
+        if x < 0 or y < 0 or x + w > screen.get_width() or y + h > screen.get_height():
+            self.message("请将选区移入屏幕")
+            return
+        try:
+            self.recording = Capture((x, y, w, h), self.format, self.fps,
+                                     self.tick, self.finished)
+        except OSError as exc:
+            self.message("录制失败", str(exc))
+            return
+        self.size_text.set_tooltip_text(None)
+        self.size_text.set_text("启动中")
+        self.update_bar()
+
+    def tick(self, seconds):
+        self.size_text.set_text(f"● {seconds // 60:02}:{seconds % 60:02}")
+
+    def finished(self, path, error):
+        self.recording = None
+        if self.closing and path:
+            self.destroy()
+            return
+        self.closing = False
+        self.last = path
+        self.update_bar()
+        if not path:
+            self.message("录制失败", error)
+
+    def open_folder(self):
+        Gio.AppInfo.launch_default_for_uri(self.last.parent.as_uri(), None)
+
+    def copy_file(self):
+        self.copied = self.last.as_uri()
+        if Gtk.selection_owner_set(self, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME):
+            self.copy.get_child().set_text("已复制")
+
+    def selection_data(self, _, data, info, timestamp):
+        if info == 0:
+            data.set_uris([self.copied])
+        else:
+            data.set(data.get_target(), 8, ("copy\n" + self.copied).encode())
+
+    def on_close(self, *_):
+        settings = {"position": tuple(self.get_position()), "size": self.area()[2:],
+                    "format": self.format, "fps": self.fps}
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(settings) + "\n")
+        if self.recording:
+            self.closing = True
+            self.toggle()
+            return True
+        return False
+
+
+def activate(app):
+    if app.get_windows():
+        app.get_windows()[0].present()
+        return
+    css = Gtk.CssProvider()
+    css.load_from_path(str(ROOT / "style.css"))
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, 600)
+    Frame(app)
+
+
+app = Gtk.Application(application_id="local.framecap.Framecap")
+app.connect("activate", activate)
+app.run()
