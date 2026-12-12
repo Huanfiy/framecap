@@ -1,4 +1,4 @@
-"""单个 FFmpeg 进程负责采集、编码与封装。"""
+"""用 FFmpeg 编码选区画面并保存成片。"""
 import os
 import subprocess
 import tempfile
@@ -7,11 +7,12 @@ from datetime import datetime
 from pathlib import Path
 
 from gi.repository import GLib
+from screencast import AreaStream
 
 
 class Capture:
     def __init__(self, rect, fmt, fps, progress, finished):
-        x, y, w, h = rect
+        _, _, w, h = rect
         folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
         folder = Path(folder or Path.home() / "Videos") / "Framecap"
         folder.mkdir(parents=True, exist_ok=True)
@@ -37,8 +38,8 @@ class Capture:
         command = [
             "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats",
             "-stats_period", "0.1", "-progress", "pipe:1", "-y",
-            "-f", "x11grab", "-probesize", "32", "-framerate", str(fps),
-            "-video_size", f"{w}x{h}", "-i", f"{os.environ['DISPLAY']}+{x},{y}",
+            "-f", "rawvideo", "-pixel_format", "bgr0", "-framerate", str(fps),
+            "-video_size", f"{w}x{h}", "-i", "pipe:0",
             "-an", *output, name,
         ]
         try:
@@ -47,14 +48,11 @@ class Capture:
         except OSError:
             self.temp.unlink(missing_ok=True)
             raise
+        self.source = AreaStream(rect, fps, self.process.stdin)
         threading.Thread(target=self._watch, args=(progress, finished)).start()
 
     def stop(self):
-        try:
-            self.process.stdin.write("q")
-            self.process.stdin.flush()
-        except BrokenPipeError:
-            pass  # 进程已退出，结果由 _watch 统一上报。
+        self.source.stop()
 
     def _watch(self, progress, finished):
         frames, seconds = 0, -1
@@ -70,14 +68,17 @@ class Capture:
                     GLib.idle_add(progress, seconds)
             elif not sep and key:
                 error = key
-        status = self.process.wait()
-        if status == 0 and frames:
+        GLib.idle_add(self._finish, finished, self.process.wait(), frames, error)
+
+    def _finish(self, finished, status, frames, error):
+        self.source.close()
+        if status == 0 and frames and not self.source.error:
             try:
                 self.temp.rename(self.path)
             except OSError as exc:
                 error = str(exc)
             else:
-                GLib.idle_add(finished, self.path, "")
+                finished(self.path, "")
                 return
         self.temp.unlink(missing_ok=True)
-        GLib.idle_add(finished, None, error or "未采集到画面")
+        finished(None, self.source.error or error or "未采集到画面")
