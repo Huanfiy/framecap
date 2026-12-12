@@ -1,0 +1,6 @@
+framecap (0.1) noble; urgency=medium
+
+  * Initial release for GNOME on X11.
+  * Record a selected area as a silent MP4 or animated GIF.
+
+ -- Huanfly <67052500+Huanfiy@users.noreply.github.com>  Fri, 11 Dec 2026 19:23:00 -0800

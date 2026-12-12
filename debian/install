@@ -1,0 +1,3 @@
+framecap capture.py screencast.py style.css usr/share/framecap/
+framecap.svg usr/share/icons/hicolor/scalable/apps/
+local.framecap.Framecap.desktop usr/share/applications/
