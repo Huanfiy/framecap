@@ -129,7 +129,9 @@ class Frame(Gtk.ApplicationWindow):
         self.rec.set_sensitive(True)
         self.pulse_start = time.monotonic()
         self.animate_corners()
-        self.bar.queue_resize()
+        # 滚轮缩放后窗口尺寸可能不再变化，立即给新显示的按钮分配空间。
+        if self.get_realized():
+            self.bar.size_allocate(self.bar.get_allocation())
 
     def area(self):
         a = self.canvas.get_allocation()
